@@ -41,6 +41,7 @@ const {
   getDatabasePermissionRole,
   getTablePermissionRoleLevelIndex,
   testDatabaseRolePermission,
+  testStandardPermission,
 } = require('../utility/hasPermission');
 const { MissingCredentialsError } = require('../utility/exceptions');
 const pipeForkLogs = require('../utility/pipeForkLogs');
@@ -56,7 +57,11 @@ const { getSshTunnel } = require('../utility/sshTunnel');
 const sessions = require('./sessions');
 const jsldata = require('./jsldata');
 const { sendToAuditLog } = require('../utility/auditlog');
-const { extractConnectionSslParams } = require('../utility/connectUtility');
+const {
+  extractConnectionSslParams,
+  decryptCloudConnection,
+  createConnectionHttpClient,
+} = require('../utility/connectUtility');
 
 const logger = getLogger('databaseConnections');
 
@@ -213,6 +218,7 @@ module.exports = {
     if (connection.useRedirectDbLogin) {
       throw new MissingCredentialsError({ conid, redirectToDbLogin: true });
     }
+    const globalSettings = await config.getSettings();
     const subprocess = fork(
       global['API_PACKAGE'] || process.argv[1],
       [
@@ -223,6 +229,10 @@ module.exports = {
         // ...process.argv.slice(3),
       ],
       {
+        env: {
+          ...process.env,
+          NODE_NO_WARNINGS: globalSettings?.['behaviour.useDiagnosticTools'] === true ? '0' : '1',
+        },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       }
     );
@@ -267,7 +277,7 @@ module.exports = {
       msgtype: 'connect',
       connection: { ...connection, database },
       structure: lastClosed ? lastClosed.structure : null,
-      globalSettings: await config.getSettings(),
+      globalSettings,
     });
     subprocess.send(connectMessage);
     return newOpened;
@@ -1040,9 +1050,10 @@ module.exports = {
 
   async getNativeOpContext(conid) {
     const sourceConnection = await connections.getCore({ conid });
-    const connection = {
-      ...decryptConnection(sourceConnection),
-    };
+    // Connections stored in a cloud folder are encrypted with the folder key, not the local one.
+    const connection = sourceConnection?._id?.startsWith('cloud://')
+      ? { ...(await decryptCloudConnection(sourceConnection)) }
+      : { ...decryptConnection(sourceConnection) };
     const driver = requireEngineDriver(connection);
 
     if (!connection.port && driver.defaultPort) {
@@ -1067,6 +1078,8 @@ module.exports = {
     }
 
     connection.ssl = await extractConnectionSslParams(connection);
+    // Drivers that back up through an HTTP API (Cloudflare D1) need the same client as when connecting.
+    connection.axios = createConnectionHttpClient(connection);
 
     const settingsValue = await config.getSettings();
 
@@ -1078,7 +1091,7 @@ module.exports = {
       }
     }
 
-    return { connection, driver, externalTools };
+    return { connection, driver, externalTools, settings: settingsValue || {} };
   },
 
   commandArgsToCommandLine(commandArgs) {
@@ -1091,8 +1104,17 @@ module.exports = {
   },
 
   nativeBackup_meta: true,
-  async nativeBackup({ conid, database, outputFile, runid, options, selectedTables, skippedTables }) {
+  async nativeBackup({ conid, database, outputFile, runid, options, selectedTables, skippedTables }, req) {
+    const loadedPermissions = await loadPermissionsFromRequest(req);
+    await testConnectionPermission(conid, req, loadedPermissions);
+    await testDatabaseRolePermission(conid, database, 'read_content', req);
+    await testStandardPermission('dbops/sql-dump/export', req, loadedPermissions);
     const effectiveOptions = options || {};
+    if (process.env.STORAGE_DATABASE && effectiveOptions.allDatabases) {
+      if (!hasPermission('all-databases', loadedPermissions)) {
+        throw new Error('DBGM-00000 Permission all-databases not granted for backup of all databases');
+      }
+    }
     const effectiveSelectedTables = selectedTables || [];
     const effectiveSkippedTables = skippedTables || [];
     const context = await this.getNativeOpContext(conid);
@@ -1100,7 +1122,9 @@ module.exports = {
     if (context.driver.supportsNodejsBackup && effectiveOptions.backupTool == context.driver.nodejsBackupTool) {
       const { connection, driver } = context;
       if (!driver.supportsNodejsBackup || !driver.backupDatabase) {
-        throw new Error('DBGM-00000 The selected database driver does not support the requested JavaScript backup tool');
+        throw new Error(
+          'DBGM-00000 The selected database driver does not support the requested JavaScript backup tool'
+        );
       }
       return runners.promiseRunCore(
         runid,
@@ -1110,7 +1134,12 @@ module.exports = {
             {
               outputFile,
               database,
-              options: effectiveOptions,
+              options: {
+                ...effectiveOptions,
+                debug:
+                  driver.engine == 'mssql@dbgate-plugin-mssql' &&
+                  context.settings['behaviour.useDiagnosticTools'] === true,
+              },
               selectedTables: effectiveSelectedTables,
               skippedTables: effectiveSkippedTables,
             },
@@ -1148,7 +1177,9 @@ module.exports = {
   async nativeBackupCommand({ conid, database, outputFile, options, selectedTables, skippedTables }) {
     const { driver } = await this.getNativeOpContext(conid);
     if (driver.supportsNodejsBackup && options?.backupTool == driver.nodejsBackupTool) {
-      throw new Error('DBGM-00000 The selected JavaScript backup tool runs inside DbGate and has no command line to copy');
+      throw new Error(
+        'DBGM-00000 The selected JavaScript backup tool runs inside DbGate and has no command line to copy'
+      );
     }
 
     const commandArgs = await this.getNativeOpCommandArgs('backup', {
@@ -1170,7 +1201,11 @@ module.exports = {
   },
 
   nativeRestore_meta: true,
-  async nativeRestore({ conid, database, inputFile, inputUploadName, runid, options }) {
+  async nativeRestore({ conid, database, inputFile, inputUploadName, runid, options }, req) {
+    const loadedPermissions = await loadPermissionsFromRequest(req);
+    await testConnectionPermission(conid, req, loadedPermissions);
+    await testDatabaseRolePermission(conid, database, 'run_script', req);
+    await testStandardPermission('dbops/sql-dump/import', req, loadedPermissions);
     const effectiveOptions = options || {};
     const restoreUploadPath = getRestoreUploadPath(inputFile, inputUploadName);
     const onFinished = () => {
@@ -1179,15 +1214,36 @@ module.exports = {
     };
 
     try {
+      const restrictToDatabase = process.env.STORAGE_DATABASE
+        ? !hasPermission('all-databases', loadedPermissions)
+        : false;
       const context = await this.getNativeOpContext(conid);
       if (context.driver.supportsNodejsRestore && effectiveOptions.restoreTool == context.driver.nodejsRestoreTool) {
         const { connection, driver } = context;
         if (!driver.supportsNodejsRestore || !driver.restoreDatabase) {
-          throw new Error('DBGM-00000 The selected database driver does not support the requested JavaScript restore tool');
+          throw new Error(
+            'DBGM-00000 The selected database driver does not support the requested JavaScript restore tool'
+          );
         }
         return runners.promiseRunCore(
           runid,
-          runner => driver.restoreDatabase(connection, { inputFile, database, options: effectiveOptions }, runner),
+          runner =>
+            driver.restoreDatabase(
+              connection,
+              {
+                inputFile,
+                database,
+                // Server-derived policy; uploaded files and request options cannot override it.
+                restrictToDatabase,
+                options: {
+                  ...effectiveOptions,
+                  debug:
+                    driver.engine == 'mssql@dbgate-plugin-mssql' &&
+                    context.settings['behaviour.useDiagnosticTools'] === true,
+                },
+              },
+              runner
+            ),
           onFinished,
           'restore'
         );
@@ -1216,7 +1272,9 @@ module.exports = {
   async nativeRestoreCommand({ conid, database, inputFile, options }) {
     const { driver } = await this.getNativeOpContext(conid);
     if (driver.supportsNodejsRestore && options?.restoreTool == driver.nodejsRestoreTool) {
-      throw new Error('DBGM-00000 The selected JavaScript restore tool runs inside DbGate and has no command line to copy');
+      throw new Error(
+        'DBGM-00000 The selected JavaScript restore tool runs inside DbGate and has no command line to copy'
+      );
     }
 
     const commandArgs = await this.getNativeOpCommandArgs('restore', {

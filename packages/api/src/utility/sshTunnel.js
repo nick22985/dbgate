@@ -23,11 +23,15 @@ const CONNECTION_FIELDS = [
 ];
 const TUNNEL_FIELDS = [...CONNECTION_FIELDS, 'server', 'port'];
 
-function callForwardProcess(connection, tunnelConfig, tunnelCacheKey, mode) {
+function callForwardProcess(connection, tunnelConfig, tunnelCacheKey, mode, globalSettings) {
   let subprocess = fork(
     global['API_PACKAGE'] || process.argv[1],
     ['--is-forked-api', '--start-process', 'sshForwardProcess', ...processArgs.getPassArgs()],
     {
+      env: {
+        ...process.env,
+        NODE_NO_WARNINGS: globalSettings?.['behaviour.useDiagnosticTools'] === true ? '0' : '1',
+      },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     }
   );
@@ -108,7 +112,7 @@ async function getSshTunnel(connection, options) {
         );
       }
 
-      const subprocess = await callForwardProcess(connection, tunnelConfig, tunnelCacheKey, mode);
+      const subprocess = await callForwardProcess(connection, tunnelConfig, tunnelCacheKey, mode, globalSettings);
 
       if (mode === 'socks') {
         logger.info(

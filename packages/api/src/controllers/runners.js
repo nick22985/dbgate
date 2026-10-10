@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const _ = require('lodash');
 const path = require('path');
 const fs = require('fs-extra');
-const byline = require('byline');
+const { createLineStream } = require('../utility/lineStream');
 const socket = require('../utility/socket');
 const { fork, spawn } = require('child_process');
 const { rundir, uploadsdir, pluginsdir, getPluginBackendPath, packagedPluginList } = require('../utility/directories');
@@ -20,6 +20,7 @@ const {
 const { handleProcessCommunication } = require('../utility/processComm');
 const processArgs = require('../utility/processArgs');
 const platformInfo = require('../utility/platformInfo');
+const config = require('./config');
 const { checkSecureDirectories, checkSecureDirectoriesInScript } = require('../utility/security');
 const { sendToAuditLog, logJsonRunnerScript } = require('../utility/auditlog');
 const { testStandardPermission } = require('../utility/hasPermission');
@@ -138,7 +139,8 @@ module.exports = {
     }
   },
 
-  startCore(runid, scriptText) {
+  async startCore(runid, scriptText) {
+    const settings = await config.getSettings();
     const directory = path.join(rundir(), runid);
     const scriptFile = path.join(uploadsdir(), runid + '.js');
     fs.writeFileSync(`${scriptFile}`, scriptText);
@@ -162,6 +164,7 @@ module.exports = {
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         env: {
           ...process.env,
+          NODE_NO_WARNINGS: settings?.['behaviour.useDiagnosticTools'] === true ? '0' : '1',
           DBGATE_API: global['API_PACKAGE'] || process.argv[1],
           ..._.fromPairs(pluginNames.map(name => [`PLUGIN_${_.camelCase(name)}`, getPluginBackendPath(name)])),
         },
@@ -180,8 +183,8 @@ module.exports = {
       }
     };
 
-    byline(subprocess.stdout).on('data', pipeDispatcher('info'));
-    byline(subprocess.stderr).on('data', pipeDispatcher('error'));
+    createLineStream(subprocess.stdout).on('data', pipeDispatcher('info'));
+    createLineStream(subprocess.stderr).on('data', pipeDispatcher('error'));
     subprocess.on('exit', code => {
       // console.log('... EXITED', code);
       this.rejectRequest(runid, { message: 'DBGM-00281 No data returned, maybe input data source is too big' });
@@ -265,10 +268,11 @@ module.exports = {
       this.opened = this.opened.filter(x => x.runid != runid);
     };
 
-    byline(subprocess.stdout).on('data', pipeDispatcher('info'));
-    byline(subprocess.stderr).on('data', pipeDispatcher('error'));
+    createLineStream(subprocess.stdout).on('data', pipeDispatcher('info'));
+    createLineStream(subprocess.stderr).on('data', pipeDispatcher('error'));
 
-    subprocess.on('exit', code => {
+    // Wait for stdio to close so all process output is dispatched before the final status.
+    subprocess.on('close', code => {
       console.log('... EXITED', code);
       logger.info({ code, pid: subprocess.pid }, 'DBGM-00017 Exited process');
       this.dispatchMessage(runid, `DBGM-00282 Finished external process with code ${code}`);
@@ -315,6 +319,7 @@ module.exports = {
 
   promiseRunCore(runid, callback, onFinished, operation = 'operation') {
     const abortController = new AbortController();
+    const outputDirectory = path.join(rundir(), runid);
     const newOpened = {
       runid,
       cancel: () => abortController.abort(),
@@ -324,10 +329,18 @@ module.exports = {
     this.dispatchMessage(runid, `DBGM-00339 Started internal ${operation} process`);
 
     Promise.resolve()
+      .then(() => fs.ensureDir(outputDirectory))
       .then(() =>
         callback({
           signal: abortController.signal,
           info: message => this.dispatchMessage(runid, message),
+          writeFile: async (name, data) => {
+            const safeName = path.basename(name);
+            if (!safeName || safeName !== name) {
+              throw new Error('DBGM-00000 Invalid runner output file name');
+            }
+            await fs.writeFile(path.join(outputDirectory, safeName), data);
+          },
         })
       )
       .then(() => {
@@ -448,7 +461,9 @@ module.exports = {
       assertValidShellApiFunctionName(functionName);
       const runid = crypto.randomUUID();
       this.requests[runid] = { resolve, reject, exitOnStreamError: true };
-      this.startCore(runid, loaderScriptTemplate(functionName, props, runid));
+      this.startCore(runid, loaderScriptTemplate(functionName, props, runid)).catch(error =>
+        this.rejectRequest(runid, error)
+      );
     });
     return promise;
   },
@@ -468,7 +483,7 @@ module.exports = {
         }
       });
       const js = await jsonScriptToJavascript(cloned);
-      this.startCore(runid, scriptTemplate(js, false));
+      this.startCore(runid, scriptTemplate(js, false)).catch(error => this.rejectRequest(runid, error));
     });
     return promise;
   },
