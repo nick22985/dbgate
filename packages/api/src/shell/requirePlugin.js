@@ -18,6 +18,7 @@ const dbgateEnv = {
     const { isProApp } = require('../utility/checkLicense');
     return isProApp();
   },
+  getSettings: () => require('../controllers/config').getSettings(),
 };
 function requirePlugin(packageName, requiredPlugin = null) {
   if (!packageName) throw new Error('Missing packageName in plugin');

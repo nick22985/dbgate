@@ -7,7 +7,12 @@ const isPromise = require('is-promise');
 const mongodb = require('mongodb');
 const { ObjectId } = require('mongodb');
 const { EJSON, Binary } = require('bson');
-const { serializeJsTypesForJsonStringify, deserializeJsTypesFromJsonParse, getLogger } = require('dbgate-tools');
+const {
+  serializeJsTypesForJsonStringify,
+  deserializeJsTypesFromJsonParse,
+  getLogger,
+  extractErrorLogData,
+} = require('dbgate-tools');
 const createBulkInsertStream = require('./createBulkInsertStream');
 const {
   convertToMongoCondition,
@@ -16,6 +21,7 @@ const {
 } = require('../frontend/convertToMongoCondition');
 
 let isProApp;
+let getSettings;
 
 const logger = getLogger('mongoDriver');
 
@@ -51,6 +57,17 @@ function findArrayResult(resValue) {
   const arrays = _.values(resValue).filter((x) => _.isArray(x));
   if (arrays.length == 1) return arrays[0];
   return null;
+}
+
+async function isMongoshEnabled() {
+  if (!getSettings) return false;
+  try {
+    const settings = await getSettings();
+    return settings?.['behaviour.mongoUseMongosh'] === true;
+  } catch (err) {
+    logger.warn(extractErrorLogData(err), 'DBGM-00000 Could not read settings, mongosh disabled');
+    return false;
+  }
 }
 
 function BinData(subType, base64) {
@@ -266,7 +283,7 @@ const drivers = driverBases.map((driverBase) => ({
     }
   },
   async stream(dbhan, sql, options) {
-    if (isProApp()) {
+    if (isProApp() || (await isMongoshEnabled())) {
       const { NodeDriverServiceProvider } = require('@mongosh/service-provider-node-driver');
       const { ElectronRuntime } = require('@mongosh/browser-runtime-electron');
 
@@ -839,6 +856,7 @@ const drivers = driverBases.map((driverBase) => ({
 
 drivers.initialize = (dbgateEnv) => {
   isProApp = dbgateEnv.isProApp;
+  getSettings = dbgateEnv.getSettings;
 };
 
 module.exports = drivers;

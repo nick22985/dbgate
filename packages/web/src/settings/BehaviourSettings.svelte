@@ -31,6 +31,15 @@
       data-testid="BehaviourSettings_useDiagnosticTools"
     />
 
+    <FormCheckboxField
+      name="behaviour.mongoUseMongosh"
+      label={_t('settings.behaviour.mongoUseMongosh', {
+        defaultMessage: 'Run MongoDB queries with mongosh (full shell syntax)',
+      })}
+      defaultValue={false}
+      data-testid="BehaviourSettings_mongoUseMongosh"
+    />
+
     <div class="heading">{_t('settings.tabPreviewMode', { defaultMessage: 'Tab Preview Mode' })}</div>
 
     <div class="tip">
