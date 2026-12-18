@@ -7,6 +7,7 @@ const spatialTypes = ['GEOGRAPHY'];
 
 /** @type {import('dbgate-types').SqlDialect} */
 const dialect = {
+  supportsTableCharts: true,
   limitSelect: true,
   rangeSelect: true,
   topRecords: true,
@@ -29,7 +30,7 @@ const dialect = {
   anonymousPrimaryKey: false,
   dropIndexContainsTableSpec: true,
   quoteIdentifier(s) {
-    return `[${s}]`;
+    return `[${String(s).replace(/]/g, ']]')}]`;
   },
 
   createColumn: true,

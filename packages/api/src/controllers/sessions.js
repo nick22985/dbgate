@@ -8,7 +8,7 @@ const path = require('path');
 const { handleProcessCommunication } = require('../utility/processComm');
 const processArgs = require('../utility/processArgs');
 const { appdir } = require('../utility/directories');
-const { getLogger, extractErrorLogData } = require('dbgate-tools');
+const { getLogger, extractErrorLogData, removeSqlFrontMatter } = require('dbgate-tools');
 const pipeForkLogs = require('../utility/pipeForkLogs');
 const config = require('./config');
 const { sendToAuditLog } = require('../utility/auditlog');
@@ -18,10 +18,49 @@ const {
   testConnectionPermission,
 } = require('../utility/hasPermission');
 const { verifyTeamFileExecToken } = require('../utility/teamFileExecToken');
+const requireEngineDriver = require('../utility/requireEngineDriver');
+// ties a session, and the result sets it makes, to the user who created it
+const { getRequestUserKey, setJslidUser, setJslidOwner } = require('../utility/jslidOwners');
 
 const logger = getLogger('sessions');
 
+// A team-file grant is checked against the statement with its front matter removed (see
+// hashTeamFileContent), but the front matter block is not required to hold only comments - so
+// the text that runs under a grant is the one that was checked. The block is blanked out rather
+// than cut, so that line numbers in messages still match the editor.
+function blankOutSqlFrontMatter(sql) {
+  if (typeof sql != 'string') return sql;
+  const body = removeSqlFrontMatter(sql) ?? '';
+  const frontMatterBlock = sql.substring(0, sql.length - body.length);
+  return frontMatterBlock.replace(/[^\n]/g, '') + body;
+}
+
+// events of a session go to the browser tab that opened it (socket.emitOwned)
+const sessionOwnerKey = sesid => socket.sessionOwnerKey(sesid);
+
+// a name of an app folder or of a query in it, which becomes part of a path under appdir();
+// "." is refused too, so an app query always lives in a real app folder, not in the appdir() root
+function isSafeAppFileName(name) {
+  return typeof name == 'string' && name.length > 0 && name != '.' && !/[\\/\0]|\.\./.test(name);
+}
+
 module.exports = {
+  // A session id is only a handle: the caller must still be allowed to use the session's connection,
+  // and a session created by a logged-in user is not usable by another user
+  async getSessionForRequest(sesid, req) {
+    const session = this.opened.find(x => x.sesid == sesid);
+    if (!session) {
+      throw new Error('Invalid session');
+    }
+    if (req) {
+      if (session.ownerKey && session.ownerKey != getRequestUserKey(req)) {
+        throw new Error('DBGM-00000 Session belongs to another user');
+      }
+      await testConnectionPermission(session.conid, req);
+    }
+    return session;
+  },
+
   /** @type {import('dbgate-types').OpenedSession[]} */
   opened: [],
   requests: {},
@@ -41,14 +80,14 @@ module.exports = {
   // },
   dispatchMessage(sesid, message) {
     if (_.isString(message)) {
-      socket.emit(`session-info-${sesid}`, {
+      socket.emitOwned(sessionOwnerKey(sesid), `session-info-${sesid}`, {
         message,
         time: new Date(),
         severity: 'info',
       });
     }
     if (_.isPlainObject(message)) {
-      socket.emit(`session-info-${sesid}`, {
+      socket.emitOwned(sessionOwnerKey(sesid), `session-info-${sesid}`, {
         time: new Date(),
         severity: 'info',
         ...message,
@@ -62,7 +101,7 @@ module.exports = {
   },
 
   handle_done(sesid, props) {
-    socket.emit(`session-done-${sesid}`);
+    socket.emitOwned(sessionOwnerKey(sesid), `session-done-${sesid}`);
     if (!props.skipFinishedMessage) {
       if (props.controlCommand) {
         this.dispatchMessage(sesid, `${_.startCase(props.controlCommand)} finished`);
@@ -72,7 +111,7 @@ module.exports = {
     }
     const session = this.opened.find(x => x.sesid == sesid);
     if (session.loadingReader_jslid) {
-      socket.emit(`session-jslid-done-${session.loadingReader_jslid}`);
+      socket.emitOwned(sessionOwnerKey(sesid), `session-jslid-done-${session.loadingReader_jslid}`);
     }
     if (props.autoCommit) {
       this.executeControlCommand({ sesid, command: 'commitTransaction' });
@@ -84,7 +123,8 @@ module.exports = {
 
   handle_recordset(sesid, props) {
     const { jslid, resultIndex } = props;
-    socket.emit(`session-recordset-${sesid}`, { jslid, resultIndex });
+    setJslidUser(jslid, this.opened.find(x => x.sesid == sesid)?.ownerKey);
+    socket.emitOwned(sessionOwnerKey(sesid), `session-recordset-${sesid}`, { jslid, resultIndex });
   },
 
   handle_endrecordset(sesid, props) {
@@ -98,23 +138,24 @@ module.exports = {
   },
 
   handle_stats(sesid, stats) {
-    jsldata.notifyChangedStats(stats);
+    jsldata.notifyChangedStats(stats, sessionOwnerKey(sesid));
   },
 
   handle_charts(sesid, props) {
     const { jslid, charts, resultIndex } = props;
-    socket.emit(`session-charts-${sesid}`, { jslid, resultIndex, charts });
+    socket.emitOwned(sessionOwnerKey(sesid), `session-charts-${sesid}`, { jslid, resultIndex, charts });
   },
 
   handle_initializeFile(sesid, props) {
     const { jslid } = props;
-    socket.emit(`session-initialize-file-${jslid}`);
+    setJslidUser(jslid, this.opened.find(x => x.sesid == sesid)?.ownerKey);
+    socket.emitOwned(sessionOwnerKey(sesid), `session-initialize-file-${jslid}`);
   },
 
   handle_changedCurrentDatabase(sesid, props) {
     const { database } = props;
     this.dispatchMessage(sesid, `Current database changed to ${database}`);
-    socket.emit(`session-changedb-${sesid}`, { database });
+    socket.emitOwned(sessionOwnerKey(sesid), `session-changedb-${sesid}`, { database });
   },
 
   handle_ping() {},
@@ -157,6 +198,8 @@ module.exports = {
     });
   },
 
+  create_access: 'self',
+
   create_meta: true,
   async create({ conid, database }, req) {
     // connections.getCore performs no authorization of its own, and the session subprocess it
@@ -189,8 +232,10 @@ module.exports = {
       subprocess,
       connection,
       sesid,
+      ownerKey: getRequestUserKey(req),
     };
     this.opened.push(newOpened);
+    socket.setOwner(sessionOwnerKey(sesid), socket.getStrmidFromRequest(req));
     subprocess.on('message', message => {
       // @ts-ignore
       const { msgtype } = message;
@@ -200,7 +245,8 @@ module.exports = {
     subprocess.on('exit', () => {
       this.opened = this.opened.filter(x => x.sesid != sesid);
       this.dispatchMessage(sesid, 'Query session closed');
-      socket.emit(`session-closed-${sesid}`);
+      socket.emitOwned(sessionOwnerKey(sesid), `session-closed-${sesid}`);
+      socket.removeOwner(sessionOwnerKey(sesid));
     });
     subprocess.on('error', () => {
       this.opened = this.opened.filter(x => x.sesid != sesid);
@@ -215,15 +261,14 @@ module.exports = {
     return _.pick(newOpened, ['conid', 'database', 'sesid']);
   },
 
+  executeQuery_access: 'self',
+
   executeQuery_meta: true,
   async executeQuery({ sesid, sql, autoCommit, autoDetectCharts, limitRows, frontMatter }, req) {
     // The session is resolved first because a team-file execution grant is only good for the
     // connection and database the file pins, so it cannot be checked without knowing which
     // session the statement would run in.
-    const session = this.opened.find(x => x.sesid == sesid);
-    if (!session) {
-      throw new Error('Invalid session');
-    }
+    const session = await this.getSessionForRequest(sesid, req);
 
     // A valid grant means this exact statement was handed to this exact caller by
     // teamFiles.getContent, which already checked their "use" access to the file - that is what
@@ -273,7 +318,7 @@ module.exports = {
     }
     session.subprocess.send({
       msgtype: 'executeQuery',
-      sql,
+      sql: standing ? blankOutSqlFrontMatter(sql) : sql,
       autoCommit,
       autoDetectCharts: autoDetectCharts || !!frontMatter?.['selected-chart'],
       limitRows,
@@ -284,12 +329,11 @@ module.exports = {
     return { state: 'ok' };
   },
 
+  executeControlCommand_access: 'self',
+
   executeControlCommand_meta: true,
-  async executeControlCommand({ sesid, command }) {
-    const session = this.opened.find(x => x.sesid == sesid);
-    if (!session) {
-      throw new Error('Invalid session');
-    }
+  async executeControlCommand({ sesid, command }, req) {
+    const session = await this.getSessionForRequest(sesid, req);
 
     logger.info({ sesid, command }, 'DBGM-00020 Processing control command');
     this.dispatchMessage(sesid, `${_.startCase(command)} started`);
@@ -298,13 +342,12 @@ module.exports = {
     return { state: 'ok' };
   },
 
+  saveQueryResultData_access: 'self',
+
   saveQueryResultData_meta: true,
   async saveQueryResultData({ sesid, changeSet, sql, autoCommit }, req) {
     await testStandardPermission('dbops/query', req);
-    const session = this.opened.find(x => x.sesid == sesid);
-    if (!session) {
-      throw new Error('Invalid session');
-    }
+    const session = await this.getSessionForRequest(sesid, req);
     await testDatabaseRolePermission(session.conid, session.database, 'run_script', req);
 
     const res = await this.sendRequest(session, { msgtype: 'saveQueryResultData', changeSet, sql, autoCommit });
@@ -316,12 +359,11 @@ module.exports = {
     return res.result || { state: 'ok' };
   },
 
+  setIsolationLevel_access: 'self',
+
   setIsolationLevel_meta: true,
-  async setIsolationLevel({ sesid, level }) {
-    const session = this.opened.find(x => x.sesid == sesid);
-    if (!session) {
-      throw new Error('Invalid session');
-    }
+  async setIsolationLevel({ sesid, level }, req) {
+    const session = await this.getSessionForRequest(sesid, req);
 
     logger.info({ sesid, level }, 'DBGM-00315 Setting transaction isolation level');
     session.subprocess.send({ msgtype: 'setIsolationLevel', level });
@@ -329,12 +371,35 @@ module.exports = {
     return { state: 'ok' };
   },
 
+  executeReader_access: 'self',
+
   executeReader_meta: true,
-  async executeReader({ conid, database, sql, queryName, appFolder }) {
-    const { sesid } = await this.create({ conid, database });
+  async executeReader({ conid, database, sql, queryName, appFolder }, req) {
+    await testConnectionPermission(conid, req);
+    // The query is read from the app folder only when both are given (see fileName below). App
+    // queries from the object list send just queryName (the label) together with their sql.
+    const isAppQuery = !!(queryName && appFolder);
+    if (isAppQuery && (!isSafeAppFileName(queryName) || !isSafeAppFileName(appFolder))) {
+      throw new Error('DBGM-00000 Invalid query name');
+    }
+    // The data grid uses this to fetch all rows of what it shows, so reading the data is enough for
+    // SQL. Drivers of document databases (MongoDB, ...) evaluate the query text as JavaScript in
+    // DbGate itself, which is running a script, so they need what sessions.executeQuery needs.
+    // That holds for app queries as well - the app file is not trusted code (its text is
+    // evaluated the same way).
+    const driver = requireEngineDriver(await connections.getCore({ conid }));
+    if (driver?.databaseEngineTypes?.includes('document')) {
+      await testStandardPermission('dbops/query', req);
+      await testDatabaseRolePermission(conid, database, 'run_script', req);
+    } else {
+      await testDatabaseRolePermission(conid, database, 'read_content', req);
+    }
+
+    const { sesid } = await this.create({ conid, database }, req);
     const session = this.opened.find(x => x.sesid == sesid);
     session.killOnDone = true;
     const jslid = crypto.randomUUID();
+    setJslidOwner(jslid, req);
     session.loadingReader_jslid = jslid;
     const fileName = queryName && appFolder ? path.join(appdir(), appFolder, `${queryName}.query.sql`) : null;
 
@@ -343,22 +408,26 @@ module.exports = {
     return { jslid };
   },
 
+  stopLoadingReader_access: 'self',
+
   stopLoadingReader_meta: true,
-  async stopLoadingReader({ jslid }) {
+  async stopLoadingReader({ jslid }, req) {
     const session = this.opened.find(x => x.loadingReader_jslid == jslid);
-    if (session) {
+    if (session && (!req || !session.ownerKey || session.ownerKey == getRequestUserKey(req))) {
       this.kill({ sesid: session.sesid });
     }
     return true;
   },
 
+  startProfiler_access: 'self',
+
   startProfiler_meta: true,
-  async startProfiler({ sesid }) {
+  async startProfiler({ sesid }, req) {
+    // the profiler shows every statement the database server runs
+    await testStandardPermission('dbops/profiler', req);
     const jslid = crypto.randomUUID();
-    const session = this.opened.find(x => x.sesid == sesid);
-    if (!session) {
-      throw new Error('Invalid session');
-    }
+    const session = await this.getSessionForRequest(sesid, req);
+    setJslidOwner(jslid, req);
 
     logger.info({ sesid }, 'DBGM-00021 Starting profiler');
     session.loadingReader_jslid = jslid;
@@ -367,12 +436,11 @@ module.exports = {
     return { state: 'ok', jslid };
   },
 
+  stopProfiler_access: 'self',
+
   stopProfiler_meta: true,
-  async stopProfiler({ sesid }) {
-    const session = this.opened.find(x => x.sesid == sesid);
-    if (!session) {
-      throw new Error('Invalid session');
-    }
+  async stopProfiler({ sesid }, req) {
+    const session = await this.getSessionForRequest(sesid, req);
     session.subprocess.send({ msgtype: 'stopProfiler' });
     return { state: 'ok' };
   },
@@ -387,21 +455,22 @@ module.exports = {
   //   return { state: 'ok' };
   // },
 
+  kill_access: 'self',
+
   kill_meta: true,
-  async kill({ sesid }) {
-    const session = this.opened.find(x => x.sesid == sesid);
-    if (!session) {
-      throw new Error('Invalid session');
-    }
+  async kill({ sesid }, req) {
+    const session = await this.getSessionForRequest(sesid, req);
     session.subprocess.kill();
     this.dispatchMessage(sesid, 'Connection closed');
     return { state: 'ok' };
   },
 
+  ping_access: 'self',
+
   ping_meta: true,
-  async ping({ sesid }) {
+  async ping({ sesid }, req) {
     const session = this.opened.find(x => x.sesid == sesid);
-    if (!session) {
+    if (!session || (req && session.ownerKey && session.ownerKey != getRequestUserKey(req))) {
       return { state: 'missing' };
     }
     try {

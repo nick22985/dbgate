@@ -1,11 +1,12 @@
 <script lang="ts">
+  import { appLocalStorage } from '../utility/appStorage';
   import _ from 'lodash';
 
   import getElectron from '../utility/getElectron';
   import hasPermission from '../utility/hasPermission';
   import localforage from 'localforage';
   import ModalBase from './ModalBase.svelte';
-  import uuidv1 from 'uuid/v1';
+  import { v1 as uuidv1 } from 'uuid';
   import { closeCurrentModal } from './modalTools';
   import { copyTextToClipboard } from '../utility/clipboard';
   import FormProvider from '../forms/FormProvider.svelte';
@@ -51,11 +52,11 @@
       if (skipEditor && match[1] == 'editor') continue;
       tabdata[match[1]] = await localforage.getItem(key);
     }
-    for (const key in localStorage) {
+    for (const key of appLocalStorage.keys()) {
       const match = key.match(re);
       if (!match) continue;
       if (skipEditor && match[1] == 'editor') continue;
-      tabdata[match[1]] = JSON.parse(localStorage.getItem(key));
+      tabdata[match[1]] = JSON.parse(appLocalStorage.getItem(key));
     }
     console.log('tabdata', tabdata, skipEditor, savingTab.tabid);
 

@@ -45,11 +45,23 @@ class InvalidJslPathError extends Error {
 function resolveJslPathUnchecked(jslid) {
   const archiveMatch = jslid.match(/^archive:\/\/([^/]+)\/(.*)$/);
   if (archiveMatch) {
-    return path.join(resolveArchiveFolder(archiveMatch[1]), `${archiveMatch[2]}.jsonl`);
+    let folder;
+    try {
+      folder = resolveArchiveFolder(archiveMatch[1]);
+    } catch (err) {
+      // an archive link outside the desktop app
+      throw new InvalidJslPathError(jslid);
+    }
+    return path.join(folder, `${archiveMatch[2]}.jsonl`);
   }
   const fileMatch = jslid.match(/^file:\/\/(.*)$/);
   if (fileMatch) {
     return fileMatch[1];
+  }
+  // a plain jslid is a result set in jsldir - with path components, '../archive/...' would reach
+  // the archive without the checks archive:// ids get
+  if (jslid.includes('/') || jslid.includes('\\') || jslid.includes('..')) {
+    throw new InvalidJslPathError(jslid);
   }
   return path.join(jsldir(), `${jslid}.jsonl`);
 }

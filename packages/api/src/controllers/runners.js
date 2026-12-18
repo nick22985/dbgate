@@ -9,6 +9,7 @@ const { rundir, uploadsdir, pluginsdir, getPluginBackendPath, packagedPluginList
 const {
   extractShellApiPlugins,
   compileShellApiFunctionName,
+  jsonToScriptLiteral,
   jsonScriptToJavascript,
   assertValidShellApiFunctionName,
   getLogger,
@@ -21,7 +22,8 @@ const { handleProcessCommunication } = require('../utility/processComm');
 const processArgs = require('../utility/processArgs');
 const platformInfo = require('../utility/platformInfo');
 const config = require('./config');
-const { checkSecureDirectories, checkSecureDirectoriesInScript } = require('../utility/security');
+const { checkSecureDirectories, isValidRunId } = require('../utility/security');
+const { checkJsonScriptAccess, checkShellFunctionCall } = require('../utility/jsonScriptAccess');
 const { sendToAuditLog, logJsonRunnerScript } = require('../utility/auditlog');
 const { testStandardPermission } = require('../utility/hasPermission');
 const logger = getLogger('runners');
@@ -73,13 +75,16 @@ dbgateApi.initializeApiEnvironment();
 ${requirePluginsTemplate(plugins)}
 require=null;
 async function run() {
-const reader=await ${compileShellApiFunctionName(functionName)}(${JSON.stringify(props)});
+const reader=await ${compileShellApiFunctionName(functionName)}(${jsonToScriptLiteral(props)});
 const writer=await dbgateApi.collectorWriter({runid: ${JSON.stringify(runid)}});
 await dbgateApi.copyStream(reader, writer);
 }
 dbgateApi.runScript(run);
 `;
 };
+
+// a stream id no browser tab has - events of runs started only to return their result go nowhere
+const INTERNAL_RUN_STREAM = '__internal_run__';
 
 module.exports = {
   /** @type {import('dbgate-types').OpenedRunner[]} */
@@ -107,7 +112,7 @@ module.exports = {
         toEmit.severity = 'error';
       }
 
-      socket.emit(`runner-info-${runid}`, toEmit);
+      socket.emitOwned(socket.runnerOwnerKey(runid), `runner-info-${runid}`, toEmit);
     }
   },
 
@@ -128,7 +133,7 @@ module.exports = {
   },
 
   handle_progress(runid, progressData) {
-    socket.emit(`runner-progress-${runid}`, progressData);
+    socket.emitOwned(socket.runnerOwnerKey(runid), `runner-progress-${runid}`, progressData);
   },
 
   rejectRequest(runid, error) {
@@ -189,7 +194,7 @@ module.exports = {
       // console.log('... EXITED', code);
       this.rejectRequest(runid, { message: 'DBGM-00281 No data returned, maybe input data source is too big' });
       logger.info({ code, pid: subprocess.pid }, 'DBGM-00016 Exited process');
-      socket.emit(`runner-done-${runid}`, code);
+      socket.emitOwned(socket.runnerOwnerKey(runid), `runner-done-${runid}`, code);
       this.opened = this.opened.filter(x => x.runid != runid);
     });
     subprocess.on('error', error => {
@@ -259,7 +264,7 @@ module.exports = {
     const finish = code => {
       if (finished) return;
       finished = true;
-      socket.emit(`runner-done-${runid}`, code);
+      socket.emitOwned(socket.runnerOwnerKey(runid), `runner-done-${runid}`, code);
       if (onFinished) {
         Promise.resolve(onFinished()).catch(error => {
           logger.error(extractErrorLogData(error), 'DBGM-00338 Error finalizing external process');
@@ -345,7 +350,7 @@ module.exports = {
       )
       .then(() => {
         this.dispatchMessage(runid, `DBGM-00340 Finished internal ${operation} process`);
-        socket.emit(`runner-done-${runid}`, { status: 'finished', exitCode: 0 });
+        socket.emitOwned(socket.runnerOwnerKey(runid), `runner-done-${runid}`, { status: 'finished', exitCode: 0 });
       })
       .catch(error => {
         const cancelled = abortController.signal.aborted;
@@ -353,7 +358,7 @@ module.exports = {
           severity: cancelled ? 'info' : 'error',
           message: extractErrorMessage(error),
         });
-        socket.emit(`runner-done-${runid}`, {
+        socket.emitOwned(socket.runnerOwnerKey(runid), `runner-done-${runid}`, {
           status: cancelled ? 'cancelled' : 'failed',
           exitCode: cancelled ? null : 1,
         });
@@ -368,15 +373,18 @@ module.exports = {
     return _.pick(newOpened, ['runid']);
   },
 
+  start_access: 'self',
+
   start_meta: true,
   async start({ script }, req) {
     const runid = crypto.randomUUID();
+    // script output and progress go to the browser tab that started it (socket.emitOwned)
+    socket.setOwner(socket.runnerOwnerKey(runid), socket.getStrmidFromRequest(req));
 
     if (script.type == 'json') {
       if (!platformInfo.isElectron) {
-        if (!checkSecureDirectoriesInScript(script)) {
-          return { errorMessage: 'DBGM-00284 Unallowed directories in script' };
-        }
+        // allowed functions, directories and the permissions for every connection it uses
+        await checkJsonScriptAccess(script, req);
       }
 
       logJsonRunnerScript(req, script);
@@ -414,10 +422,14 @@ module.exports = {
     return this.startCore(runid, scriptTemplate(script, false));
   },
 
+  getNodeScript_access: 'user',
+
   getNodeScript_meta: true,
   async getNodeScript({ script }) {
     return scriptTemplate(script, true);
   },
+
+  cancel_access: 'user',
 
   cancel_meta: true,
   async cancel({ runid }) {
@@ -433,8 +445,14 @@ module.exports = {
     return { state: 'ok' };
   },
 
+  files_access: 'self',
+
   files_meta: true,
   async files({ runid }) {
+    // runid is a directory name under rundir() - '../..' would list any directory
+    if (!isValidRunId(runid)) {
+      throw new Error('DBGM-00000 Invalid runid');
+    }
     const directory = path.join(rundir(), runid);
     const files = await fs.readdir(directory);
     const res = [];
@@ -449,17 +467,22 @@ module.exports = {
     return res;
   },
 
+  loadReader_access: 'self',
+
   loadReader_meta: true,
-  async loadReader({ functionName, props }) {
+  async loadReader({ functionName, props }, req) {
     if (!platformInfo.isElectron) {
       if (props?.fileName && !checkSecureDirectories(props.fileName)) {
         return { errorMessage: 'DBGM-00289 Unallowed file' };
       }
+      await checkShellFunctionCall(functionName, props, req);
     }
 
     const promise = new Promise((resolve, reject) => {
       assertValidShellApiFunctionName(functionName);
       const runid = crypto.randomUUID();
+      // the result is returned by this call; nobody listens to the runner's events
+      socket.setOwner(socket.runnerOwnerKey(runid), INTERNAL_RUN_STREAM);
       this.requests[runid] = { resolve, reject, exitOnStreamError: true };
       this.startCore(runid, loaderScriptTemplate(functionName, props, runid)).catch(error =>
         this.rejectRequest(runid, error)
@@ -468,14 +491,21 @@ module.exports = {
     return promise;
   },
 
+  scriptResult_access: 'self',
+
   scriptResult_meta: true,
-  async scriptResult({ script }) {
+  async scriptResult({ script }, req) {
     if (script.type != 'json') {
       return { errorMessage: 'DBGM-00290 Only JSON scripts are allowed' };
+    }
+    if (!platformInfo.isElectron) {
+      await checkJsonScriptAccess(script, req);
     }
 
     const promise = new Promise(async (resolve, reject) => {
       const runid = crypto.randomUUID();
+      // the result is returned by this call; nobody listens to the runner's events
+      socket.setOwner(socket.runnerOwnerKey(runid), INTERNAL_RUN_STREAM);
       this.requests[runid] = { resolve, reject, exitOnStreamError: true };
       const cloned = _.cloneDeepWith(script, node => {
         if (node?.$replace == 'runid') {

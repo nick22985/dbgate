@@ -21,6 +21,7 @@ const spatialTypes = [
 
 /** @type {import('dbgate-types').SqlDialect} */
 const dialect = {
+  supportsTableCharts: true,
   rangeSelect: true,
   stringEscapeChar: '\\',
   fallbackDataType: 'longtext',
@@ -29,12 +30,13 @@ const dialect = {
   explicitDropConstraint: true,
   allowMultipleValuesInsert: true,
   quoteIdentifier(s) {
-    return '`' + s + '`';
+    return '`' + String(s).replace(/`/g, '``') + '`';
   },
 
   createColumn: true,
   dropColumn: true,
   changeColumn: true,
+  changeColumnPosition: true,
   changeAutoIncrement: true,
   createIndex: true,
   dropIndex: true,
@@ -184,7 +186,7 @@ const mysqlDriverBase = {
       return ['awsRegion', 'secretAccessKey', 'accessKeyId', 'server', 'port'].includes(field);
     }
 
-    if (['password'].includes(field)) {
+    if (['password', 'enableCleartextPlugin'].includes(field)) {
       return true;
     }
 

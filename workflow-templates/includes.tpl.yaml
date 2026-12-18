@@ -7,9 +7,9 @@ checkout-and-merge-pro:
       repository: dbgate/dbgate-pro
       token: ${{ secrets.GH_TOKEN }}
       path: dbgate-pro
-      ref: 126947202f34d907b9cb1d48b80fe0d336f88856
+      ref: fc175b535f7ffb432d7deb20deac25e5fa7310a4
   - name: Diflow install
-    run: npm install -g diflow
+    run: npm install -g diflow@1.0.6
   - name: Merge dbgate/dbgate-pro
     shell: bash
     run: |
